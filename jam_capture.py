@@ -16,6 +16,7 @@ Usage:
 
 Output layout (per game id):
     <out>/index.json                    summary of all captured games
+    <out>/prepared_teams.json           ScoreBoard.PreparedTeam rosters
     <out>/capture.log                   append-only log of this tool
     <out>/<game-id>/game.json           latest full game state (CRG save format)
     <out>/<game-id>/meta.json           capture metadata (teams, timestamps, ...)
@@ -26,22 +27,32 @@ No dependencies beyond the Python 3.9+ standard library.
 
 import argparse
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Dict, Optional, Tuple
 
-CAPTURE_VERSION = "1.0"
+try:
+    import fcntl
+except ImportError:  # non-POSIX; concurrent-run guard becomes a no-op
+    fcntl = None
+
+CAPTURE_VERSION = "1.1"
 GAME_ID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 # Keys that tick on their own while a clock runs; changes to only these are
 # not worth calling "edits" when re-fetching an earlier game.
 CLOCK_TICK_RE = re.compile(r"\.Clock\([^)]*\)\.(Time|InvertedTime)$")
+ROSTER_KEY_RE = re.compile(r"\.Team\([12]\)\.Skater\(")
 
 
 class FetchError(Exception):
@@ -52,10 +63,19 @@ class FetchError(Exception):
         self.not_found = not_found
 
 
+class CaptureBusyError(Exception):
+    """Another jam_capture process already owns the output directory."""
+
+
 def utc_stamp(ts: Optional[float] = None) -> str:
-    """ISO-8601 UTC timestamp, filesystem-safe variant used for snapshot names."""
-    t = time.gmtime(ts if ts is not None else time.time())
-    return time.strftime("%Y-%m-%dT%H-%M-%SZ", t)
+    """ISO-8601 UTC timestamp, filesystem-safe variant used for snapshot names.
+
+    Millisecond precision so two snapshots of the same game in the same
+    second (e.g. periodic + forced-on-switch) cannot overwrite each other.
+    """
+    ts = ts if ts is not None else time.time()
+    ms = int((ts % 1) * 1000)
+    return time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime(ts)) + "-%03dZ" % ms
 
 
 def iso_now(ts: Optional[float] = None) -> str:
@@ -64,8 +84,12 @@ def iso_now(ts: Optional[float] = None) -> str:
 
 
 def atomic_write_json(path: str, data: dict) -> None:
-    """Write JSON to path via a temp file + rename so readers never see a torn file."""
-    tmp = path + ".tmp"
+    """Write JSON to path via a temp file + rename so readers never see a torn file.
+
+    The temp name embeds the pid so two accidental concurrent captures cannot
+    truncate each other's in-flight temp file; last complete rename wins.
+    """
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, sort_keys=True, ensure_ascii=False)
         f.write("\n")
@@ -74,25 +98,61 @@ def atomic_write_json(path: str, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def build_base_url(host: str, port: int) -> str:
+    """Compose the scoreboard base URL, handling host:port and IPv6 literals."""
+    host = host.strip()
+    if host.startswith("["):  # [v6] or [v6]:port, already bracketed
+        if host.endswith("]"):
+            return "http://%s:%d" % (host, port)
+        return "http://" + host
+    try:
+        is_v6 = ipaddress.ip_address(host.split("%", 1)[0]).version == 6
+    except ValueError:
+        is_v6 = False
+    if is_v6:
+        return "http://[%s]:%d" % (host, port)
+    if ":" in host:
+        return "http://" + host
+    return "http://%s:%d" % (host, port)
+
+
 class Logger:
-    """Console + append-only file logging with timestamps."""
+    """Console + append-only file logging with timestamps.
+
+    Never raises: a dead stdout pipe or a full disk must not take down the
+    capture loop, so failed console writes disable the console and failed
+    file writes drop the line.
+    """
 
     def __init__(self, log_path: Optional[str] = None):
         self.log_path = log_path
         self._fh = None
+        self._console_ok = True
         if log_path:
-            self._fh = open(log_path, "a", encoding="utf-8", buffering=1)
+            try:
+                self._fh = open(log_path, "a", encoding="utf-8", buffering=1)
+            except OSError:
+                self._fh = None
 
     def log(self, message: str, console: bool = True) -> None:
         line = "%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
-        if console:
-            print(line, flush=True)
+        if console and self._console_ok:
+            try:
+                print(line, flush=True)
+            except OSError:
+                self._console_ok = False
         if self._fh:
-            self._fh.write(line + "\n")
+            try:
+                self._fh.write(line + "\n")
+            except OSError:
+                pass
 
     def close(self) -> None:
         if self._fh:
-            self._fh.close()
+            try:
+                self._fh.close()
+            except OSError:
+                pass
             self._fh = None
 
 
@@ -104,10 +164,11 @@ class GameRecord:
         self.dir = os.path.join(out_dir, game_id)
         self.state_hash: Optional[str] = None
         self.significant_hash: Optional[str] = None  # ignores bare clock ticks
-        self.last_refresh = 0.0    # monotonic time of last successful fetch
-        self.last_snapshot = 0.0   # monotonic time of last snapshot written
+        self.last_refresh = 0.0                      # monotonic; ordering only
+        self.last_snapshot: Optional[float] = None   # monotonic; None = due now
         self.snapshot_dirty = False
-        self.missing_since: Optional[float] = None  # monotonic; game gone from scoreboard
+        self.missing_since: Optional[float] = None   # monotonic; gone from scoreboard
+        self.has_rosters: Optional[bool] = None
         self.meta: dict = {}
 
     @property
@@ -133,6 +194,7 @@ class Capture:
         interval: float = 3.0,
         snapshot_every: float = 300.0,
         refresh_every: float = 60.0,
+        prepared_every: float = 3600.0,
         missing_retry: float = 600.0,
         http_timeout: float = 5.0,
         heartbeat_every: float = 60.0,
@@ -143,6 +205,7 @@ class Capture:
         self.interval = interval
         self.snapshot_every = snapshot_every
         self.refresh_every = refresh_every
+        self.prepared_every = prepared_every
         self.missing_retry = missing_retry
         self.http_timeout = http_timeout
         self.heartbeat_every = heartbeat_every
@@ -152,14 +215,44 @@ class Capture:
         self.current_game_id: Optional[str] = None
         self.scoreboard_version: Optional[str] = None
         self.consecutive_failures = 0
+        self.consecutive_disk_errors = 0
         self.total_updates = 0
         self.last_summary: Optional[Tuple] = None
-        self.last_heartbeat = 0.0
-        self.last_refresh_cycle = 0.0
+        self.last_heartbeat: Optional[float] = None       # monotonic; None = due now
+        self.last_refresh_cycle: Optional[float] = None   # monotonic; None = due now
+        self.last_prepared_fetch: Optional[float] = None  # monotonic; None = due now
+        self.prepared_hash: Optional[str] = None
         self.stop_requested = False
+        self._lock_fh = None
 
         os.makedirs(self.out_dir, exist_ok=True)
+        self._acquire_lock()
         self._load_existing_games()
+
+    # ---------------------------------------------------------------- locking
+
+    def _acquire_lock(self) -> None:
+        """Refuse to run if another capture already owns this output dir."""
+        if fcntl is None:
+            return
+        lock_path = os.path.join(self.out_dir, "capture.lock")
+        try:
+            fh = open(lock_path, "w")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise CaptureBusyError(
+                "another jam_capture is already writing to %s "
+                "(two captures of the same dir would fight; stop the other one first)"
+                % self.out_dir)
+        self._lock_fh = fh
+
+    def _release_lock(self) -> None:
+        if self._lock_fh is not None:
+            try:
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
 
     # ------------------------------------------------------------- fetching
 
@@ -172,7 +265,10 @@ class Capture:
                 body = resp.read()
         except urllib.error.HTTPError as e:
             raise FetchError("HTTP %d from %s" % (e.code, url), not_found=(e.code == 404))
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError,
+                TimeoutError, ValueError) as e:
+            # ValueError covers urllib's InvalidURL and friends; HTTPException
+            # covers truncated bodies (IncompleteRead) and malformed responses.
             raise FetchError("cannot reach scoreboard: %s" % e)
         try:
             data = json.loads(body.decode("utf-8"))
@@ -229,6 +325,13 @@ class Capture:
                 except (OSError, ValueError):
                     rec.meta = {}
             self.games[name] = rec
+        prepared_path = os.path.join(self.out_dir, "prepared_teams.json")
+        if os.path.exists(prepared_path):
+            try:
+                with open(prepared_path, encoding="utf-8") as f:
+                    self.prepared_hash = self._hash_state(json.load(f)["state"])
+            except (OSError, ValueError, KeyError):
+                pass
         if self.games:
             self.logger.log("resuming: found %d previously captured game(s) in %s"
                             % (len(self.games), self.out_dir))
@@ -276,7 +379,8 @@ class Capture:
         }
 
     def update_game(self, game_id: str, state: Dict[str, object], is_current: bool) -> bool:
-        """Persist a freshly fetched game state. Returns True if data changed."""
+        """Persist a freshly fetched game state. Returns True if data changed
+        beyond bare clock ticks."""
         now = time.monotonic()
         rec = self.games.get(game_id)
         if rec is None:
@@ -284,6 +388,14 @@ class Capture:
             self.games[game_id] = rec
         rec.last_refresh = now
         rec.missing_since = None
+
+        had_rosters = rec.has_rosters
+        rec.has_rosters = any(ROSTER_KEY_RE.search(k) for k in state)
+        if is_current and not rec.has_rosters and had_rosters is None:
+            self.logger.log(
+                "WARNING: game %s has NO skater rosters loaded — connect/load the "
+                "teams on the scoreboard before first whistle, or lineups and "
+                "penalties will have no names" % game_id[:8])
 
         new_hash = self._hash_state(state)
         if new_hash == rec.state_hash:
@@ -302,9 +414,13 @@ class Capture:
         meta = rec.meta or {}
         meta.setdefault("game_id", game_id)
         meta.setdefault("first_captured", iso_now())
+        try:
+            updates = int(meta.get("updates", 0)) + 1
+        except (TypeError, ValueError):
+            updates = 1
         meta.update({
             "last_updated": iso_now(),
-            "updates": int(meta.get("updates", 0)) + 1,
+            "updates": updates,
             "scoreboard": self.base_url,
             "scoreboard_version": self.scoreboard_version,
             "capture_version": CAPTURE_VERSION,
@@ -323,7 +439,8 @@ class Capture:
         if not rec.snapshot_dirty:
             return
         now = time.monotonic()
-        if not force and (now - rec.last_snapshot) < self.snapshot_every:
+        if (not force and rec.last_snapshot is not None
+                and (now - rec.last_snapshot) < self.snapshot_every):
             return
         if rec.state_hash is None or not os.path.exists(rec.game_path):
             return
@@ -332,7 +449,7 @@ class Capture:
         try:
             with open(rec.game_path, "rb") as src:
                 data = src.read()
-            tmp = snap_path + ".tmp"
+            tmp = "%s.%d.tmp" % (snap_path, os.getpid())
             with open(tmp, "wb") as dst:
                 dst.write(data)
             os.replace(tmp, snap_path)
@@ -386,30 +503,59 @@ class Capture:
 
     def _heartbeat(self) -> None:
         now = time.monotonic()
-        if (now - self.last_heartbeat) < self.heartbeat_every:
+        if (self.last_heartbeat is not None
+                and (now - self.last_heartbeat) < self.heartbeat_every):
             return
         self.last_heartbeat = now
         gid = (self.current_game_id or "none")[:8]
         self.logger.log("capturing (game %s, %d game(s) on disk, %d update(s) written)"
                         % (gid, len(self.games), self.total_updates))
+        rec = self.games.get(self.current_game_id) if self.current_game_id else None
+        if rec is not None and rec.has_rosters is False:
+            self.logger.log("WARNING: current game still has NO skater rosters — "
+                            "lineups/penalties will be nameless until teams are loaded")
 
     # ----------------------------------------------------------- poll cycle
 
     def poll_once(self) -> None:
-        """One capture cycle: current game, then maybe one background refresh."""
+        """One capture cycle: current game, prepared teams, background refresh."""
         try:
-            game_id = self.fetch_current_game_id()
-            if game_id != self.current_game_id:
-                self._handle_game_switch(game_id)
-            if game_id is not None:
-                state = self.fetch_game(game_id)
-                self.update_game(game_id, state, is_current=True)
-            self._note_success()
+            self._poll_current_game()
+            self._capture_prepared_teams()
+            self._refresh_background_game()
         except FetchError as e:
             self._note_failure(e)
             return
-        self._refresh_background_game()
+        except OSError as e:
+            self._note_disk_error(e)
+            return
+        self.consecutive_disk_errors = 0
         self._heartbeat()
+
+    def _poll_current_game(self) -> None:
+        game_id = self.fetch_current_game_id()
+        if game_id != self.current_game_id:
+            self._handle_game_switch(game_id)
+        if game_id is not None:
+            try:
+                state = self.fetch_game(game_id)
+            except FetchError as e:
+                if not e.not_found:
+                    raise
+                # Dangling CurrentGame pointer (game deleted / autosave mixup):
+                # keep whatever we captured and keep the rest of the loop alive.
+                rec = self.games.get(game_id)
+                if rec is not None and rec.missing_since is None:
+                    rec.missing_since = time.monotonic()
+                    self._write_index()
+                    self.logger.log("WARNING: current game %s is not on the scoreboard; "
+                                    "keeping local copy" % game_id[:8])
+                elif rec is None:
+                    self.logger.log("WARNING: current game %s is not on the scoreboard"
+                                    % game_id[:8], console=False)
+            else:
+                self.update_game(game_id, state, is_current=True)
+        self._note_success()
 
     def _handle_game_switch(self, new_id: Optional[str]) -> None:
         old_id = self.current_game_id
@@ -425,6 +571,30 @@ class Capture:
         else:
             self.logger.log("current game: %s" % new_id)
 
+    def _capture_prepared_teams(self) -> None:
+        """Mirror ScoreBoard.PreparedTeam rosters; skaters can live only there
+        when a game was started without connecting the teams."""
+        now = time.monotonic()
+        if (self.last_prepared_fetch is not None
+                and (now - self.last_prepared_fetch) < self.prepared_every):
+            return
+        try:
+            state = self.fetch_state("ScoreBoard.PreparedTeam")
+        except FetchError:
+            return  # connectivity issues are reported by the main poll path
+        self.last_prepared_fetch = now
+        if not any(k.startswith("ScoreBoard.PreparedTeam") for k in state):
+            return
+        new_hash = self._hash_state(state)
+        if new_hash == self.prepared_hash:
+            return
+        atomic_write_json(os.path.join(self.out_dir, "prepared_teams.json"),
+                          {"state": state})
+        first = self.prepared_hash is None
+        self.prepared_hash = new_hash
+        self.logger.log("captured prepared-team rosters (%d keys)" % len(state),
+                        console=first)
+
     def _refresh_background_game(self) -> None:
         """Re-fetch one previously captured, non-current game per refresh window.
 
@@ -432,7 +602,8 @@ class Capture:
         game has started; this keeps earlier games' files up to date.
         """
         now = time.monotonic()
-        if (now - self.last_refresh_cycle) < self.refresh_every:
+        if (self.last_refresh_cycle is not None
+                and (now - self.last_refresh_cycle) < self.refresh_every):
             return
         candidates = []
         for gid, rec in self.games.items():
@@ -472,21 +643,48 @@ class Capture:
             self.logger.log("WARNING: %s (attempt %d; will keep retrying)"
                             % (err, self.consecutive_failures))
 
+    def _note_disk_error(self, err: OSError) -> None:
+        self.consecutive_disk_errors += 1
+        remind_every = max(1, int(60 / max(self.interval, 0.1)))
+        if self.consecutive_disk_errors == 1 or self.consecutive_disk_errors % remind_every == 0:
+            self.logger.log("WARNING: disk write failed: %s (attempt %d; data will be "
+                            "re-fetched and written once the disk recovers)"
+                            % (err, self.consecutive_disk_errors))
+
     # ----------------------------------------------------------------- main
 
     def shutdown(self) -> None:
-        for rec in self.games.values():
-            self._maybe_snapshot(rec, force=True)
-        self._write_index()
+        try:
+            for rec in self.games.values():
+                self._maybe_snapshot(rec, force=True)
+            self._write_index()
+        except OSError as e:
+            self.logger.log("WARNING: final snapshot/index write failed: %s" % e)
         self.logger.log("capture stopped (%d game(s), %d update(s) written)"
                         % (len(self.games), self.total_updates))
+        self._release_lock()
 
     def run(self) -> None:
         self.logger.log("polling %s every %.1fs -> %s"
                         % (self.base_url, self.interval, os.path.abspath(self.out_dir)))
+        gap_threshold = max(5 * self.interval, 30.0)
+        last_cycle_wall = time.time()
         while not self.stop_requested:
+            wall = time.time()
+            gap = wall - last_cycle_wall
+            if gap > gap_threshold:
+                self.logger.log("WARNING: CAPTURE GAP — no polling between %s and %s "
+                                "(~%ds); the system probably slept. Jams in that window "
+                                "were not captured." % (iso_now(last_cycle_wall),
+                                                        iso_now(wall), int(gap)))
+            last_cycle_wall = wall
             started = time.monotonic()
-            self.poll_once()
+            try:
+                self.poll_once()
+            except Exception:
+                # Last-resort guard: an unattended capture must never die.
+                self.logger.log("ERROR: unexpected exception in poll cycle "
+                                "(continuing):\n%s" % traceback.format_exc())
             if self.stop_requested:
                 break
             elapsed = time.monotonic() - started
@@ -496,6 +694,20 @@ class Capture:
             while not self.stop_requested and time.monotonic() < end:
                 time.sleep(min(0.2, max(0.0, end - time.monotonic())))
         self.shutdown()
+
+
+def start_caffeinate(logger: Logger) -> None:
+    """Best-effort: keep macOS from idle-sleeping while capture runs."""
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        logger.log("caffeinate running: system idle sleep prevented while capturing "
+                   "(don't close the laptop lid)")
+    except OSError as e:
+        logger.log("WARNING: could not start caffeinate (%s) — keep the machine "
+                   "awake manually or jams will be missed" % e)
 
 
 def parse_args(argv=None):
@@ -515,6 +727,8 @@ def parse_args(argv=None):
                    help="seconds between re-fetches of earlier games (default: %(default)s)")
     p.add_argument("--http-timeout", type=float, default=5.0,
                    help="HTTP request timeout in seconds (default: %(default)s)")
+    p.add_argument("--no-caffeinate", action="store_true",
+                   help="do not spawn caffeinate to keep macOS awake")
     p.add_argument("--once", action="store_true",
                    help="poll a single cycle and exit (for testing)")
     return p.parse_args(argv)
@@ -522,30 +736,37 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    host = args.host
-    if ":" in host:
-        base_url = "http://" + host
-    else:
-        base_url = "http://%s:%d" % (host, args.port)
+    base_url = build_base_url(args.host, args.port)
 
     out_dir = os.path.expanduser(args.out)
     os.makedirs(out_dir, exist_ok=True)
     logger = Logger(os.path.join(out_dir, "capture.log"))
-    capture = Capture(
-        base_url=base_url,
-        out_dir=out_dir,
-        interval=args.interval,
-        snapshot_every=args.snapshot_every,
-        refresh_every=args.refresh_every,
-        http_timeout=args.http_timeout,
-        logger=logger,
-    )
+    try:
+        capture = Capture(
+            base_url=base_url,
+            out_dir=out_dir,
+            interval=args.interval,
+            snapshot_every=args.snapshot_every,
+            refresh_every=args.refresh_every,
+            http_timeout=args.http_timeout,
+            logger=logger,
+        )
+    except CaptureBusyError as e:
+        logger.log("ERROR: %s" % e)
+        logger.close()
+        return 1
+
+    if not args.no_caffeinate and not args.once:
+        start_caffeinate(logger)
 
     def request_stop(signum, frame):
         capture.stop_requested = True
 
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
+    if hasattr(signal, "SIGHUP"):
+        # A dying terminal/SSH session must not take the capture down.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     try:
         if args.once:

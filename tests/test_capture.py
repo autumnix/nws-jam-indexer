@@ -16,7 +16,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from jam_capture import Capture, Logger  # noqa: E402
+import jam_capture  # noqa: E402
+from jam_capture import (Capture, CaptureBusyError, Logger,  # noqa: E402
+                         build_base_url)
 
 GAME_A = "aaaaaaaa-1111-2222-3333-444444444444"
 GAME_B = "bbbbbbbb-1111-2222-3333-444444444444"
@@ -25,9 +27,9 @@ VERSION_KEYS = {"ScoreBoard.Version(release)": "v2025.9-test"}
 
 
 def make_game(game_id, team1="Home", team2="Away", jam=1, score1=0, score2=0,
-              jammer="Slammer"):
+              jammer="Slammer", with_rosters=True):
     g = "ScoreBoard.Game(%s)" % game_id
-    return {
+    state = {
         g + ".Id": game_id,
         g + ".State": "Running",
         g + ".Name": "%s vs %s" % (team1, team2),
@@ -42,6 +44,10 @@ def make_game(game_id, team1="Home", team2="Away", jam=1, score1=0, score2=0,
         g + ".Period(1).Jam(%d).WalltimeStart" % jam: 1775926744792,
         g + ".Period(1).Jam(%d).TeamJam(1).Fielding(Jammer).SkaterNumber" % jam: jammer,
     }
+    if with_rosters:
+        state[g + ".Team(1).Skater(sk1).Name"] = "Skater One"
+        state[g + ".Team(2).Skater(sk2).Name"] = "Skater Two"
+    return state
 
 
 class MockCRG:
@@ -49,7 +55,7 @@ class MockCRG:
 
     def __init__(self):
         self.state = dict(VERSION_KEYS)
-        self.fail_mode = None  # None | "refuse" | "500"
+        self.fail_mode = None  # None | "refuse" | "500" | "truncate"
         self.lock = threading.Lock()
 
         mock = self
@@ -75,16 +81,17 @@ class MockCRG:
                 result = {k: v for k, v in state.items()
                           if any(k.startswith(p) for p in prefixes if p)
                           or k.startswith("ScoreBoard.Version")}
-                if all(k.startswith("ScoreBoard.Version") for k in result):
-                    non_version_requested = any(
-                        not p.startswith("ScoreBoard.Version") for p in prefixes if p)
-                    if non_version_requested and len(result) == len(VERSION_KEYS):
-                        # Real servlet still returns Version keys; emulate that
-                        # (a deleted game yields a Version-only response).
-                        pass
                 body = json.dumps({"state": result}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                if fail == "truncate":
+                    # Advertise more than we send, then hang up: the client
+                    # sees http.client.IncompleteRead.
+                    self.send_header("Content-Length", str(len(body) + 1000))
+                    self.end_headers()
+                    self.wfile.write(body[: max(1, len(body) // 2)])
+                    self.connection.close()
+                    return
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -140,9 +147,12 @@ class CaptureTest(unittest.TestCase):
         self.crg = MockCRG()
         self.out = tempfile.mkdtemp(prefix="jamcap-test-")
         self.logger = QuietLogger()
+        self.captures = []
 
     def tearDown(self):
         self.crg.close()
+        for cap in self.captures:
+            cap._release_lock()
         shutil.rmtree(self.out, ignore_errors=True)
 
     def new_capture(self, **kw):
@@ -150,7 +160,9 @@ class CaptureTest(unittest.TestCase):
                         snapshot_every=9999, refresh_every=0, http_timeout=2,
                         logger=self.logger)
         defaults.update(kw)
-        return Capture(**defaults)
+        cap = Capture(**defaults)
+        self.captures.append(cap)
+        return cap
 
     def read_json(self, *parts):
         with open(os.path.join(self.out, *parts)) as f:
@@ -251,6 +263,66 @@ class CaptureTest(unittest.TestCase):
         cap.poll_once()
         self.assertEqual(cap.consecutive_failures, 1)
 
+    def test_truncated_response_does_not_crash(self):
+        # A scoreboard restart or WiFi drop mid-body raises
+        # http.client.IncompleteRead; it must become a FetchError, not death.
+        self.crg.put_game(make_game(GAME_A))
+        self.crg.set_current(GAME_A)
+        cap = self.new_capture()
+        self.crg.fail_mode = "truncate"
+        cap.poll_once()  # must not raise
+        self.assertEqual(cap.consecutive_failures, 1)
+        self.crg.fail_mode = None
+        cap.poll_once()
+        self.assertEqual(cap.consecutive_failures, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.out, GAME_A, "game.json")))
+
+    def test_disk_error_does_not_crash(self):
+        self.crg.put_game(make_game(GAME_A))
+        self.crg.set_current(GAME_A)
+        cap = self.new_capture()
+        real_write = jam_capture.atomic_write_json
+
+        def broken_write(path, data):
+            raise OSError(28, "No space left on device")
+
+        jam_capture.atomic_write_json = broken_write
+        try:
+            cap.poll_once()  # must not raise
+        finally:
+            jam_capture.atomic_write_json = real_write
+        self.assertEqual(cap.consecutive_disk_errors, 1)
+        self.assertFalse(os.path.exists(os.path.join(self.out, GAME_A, "game.json")))
+        # disk recovers -> the same state is re-fetched and written
+        cap.poll_once()
+        self.assertEqual(cap.consecutive_disk_errors, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.out, GAME_A, "game.json")))
+
+    def test_second_instance_refused(self):
+        self.crg.put_game(make_game(GAME_A))
+        self.crg.set_current(GAME_A)
+        cap1 = self.new_capture()
+        with self.assertRaises(CaptureBusyError):
+            self.new_capture()
+        cap1.shutdown()  # releases the lock
+        cap3 = self.new_capture()
+        cap3.poll_once()
+
+    def test_dangling_current_game_keeps_loop_alive(self):
+        # CurrentGame points at a game that is not on the scoreboard: not a
+        # connectivity failure, and background refresh must keep running.
+        self.crg.put_game(make_game(GAME_A))
+        self.crg.set_current(GAME_A)
+        cap = self.new_capture()
+        cap.poll_once()
+        ghost = "cccccccc-1111-2222-3333-444444444444"
+        self.crg.set_current(ghost)
+        self.crg.set_key("ScoreBoard.Game(%s).Team(1).Score" % GAME_A, 13)
+        cap.poll_once()
+        self.assertEqual(cap.consecutive_failures, 0)
+        game = self.read_json(GAME_A, "game.json")  # refresh still ran
+        self.assertEqual(game["state"]["ScoreBoard.Game(%s).Team(1).Score" % GAME_A], 13)
+
     def test_deleted_game_keeps_local_copy(self):
         self.crg.put_game(make_game(GAME_A))
         self.crg.set_current(GAME_A)
@@ -272,6 +344,7 @@ class CaptureTest(unittest.TestCase):
         self.crg.set_current(GAME_A)
         cap1 = self.new_capture()
         cap1.poll_once()
+        cap1.shutdown()
         # fresh process, same out dir: unchanged state must not rewrite
         cap2 = self.new_capture()
         self.assertIn(GAME_A, cap2.games)
@@ -293,18 +366,26 @@ class CaptureTest(unittest.TestCase):
             leftovers += [f for f in files if f.endswith(".tmp")]
         self.assertEqual(leftovers, [])
 
+    def test_first_snapshot_is_immediate(self):
+        self.crg.put_game(make_game(GAME_A))
+        self.crg.set_current(GAME_A)
+        cap = self.new_capture(snapshot_every=9999)
+        cap.poll_once()
+        snaps = os.listdir(os.path.join(self.out, GAME_A, "snapshots"))
+        self.assertEqual(len(snaps), 1)
+
     def test_snapshot_on_switch_and_shutdown(self):
         self.crg.put_game(make_game(GAME_A))
         self.crg.set_current(GAME_A)
         cap = self.new_capture(snapshot_every=9999)
-        cap.poll_once()  # first snapshot happens immediately (last_snapshot=0)
+        cap.poll_once()  # first snapshot fires immediately (sentinel is None)
         self.crg.set_key("ScoreBoard.Game(%s).Team(1).Score" % GAME_A, 4)
         self.crg.put_game(make_game(GAME_B))
         cap.poll_once()
         self.crg.set_current(GAME_B)
         cap.poll_once()  # switch forces a snapshot of A's latest
         snaps = os.listdir(os.path.join(self.out, GAME_A, "snapshots"))
-        self.assertGreaterEqual(len(snaps), 1)
+        self.assertGreaterEqual(len(snaps), 2)
         cap.shutdown()
         snaps_b = os.listdir(os.path.join(self.out, GAME_B, "snapshots"))
         self.assertGreaterEqual(len(snaps_b), 1)
@@ -314,6 +395,56 @@ class CaptureTest(unittest.TestCase):
         cap = self.new_capture()
         cap.poll_once()  # must not raise
         self.assertIsNone(cap.current_game_id)
+
+    def test_rosterless_game_warns(self):
+        self.crg.put_game(make_game(GAME_A, with_rosters=False))
+        self.crg.set_current(GAME_A)
+        cap = self.new_capture()
+        cap.poll_once()
+        self.assertTrue(any("NO skater rosters" in l for l in self.logger.lines))
+
+    def test_rostered_game_does_not_warn(self):
+        self.crg.put_game(make_game(GAME_A, with_rosters=True))
+        self.crg.set_current(GAME_A)
+        cap = self.new_capture()
+        cap.poll_once()
+        self.assertFalse(any("NO skater rosters" in l for l in self.logger.lines))
+
+    def test_prepared_teams_captured(self):
+        self.crg.put_game(make_game(GAME_A))
+        self.crg.set_current(GAME_A)
+        key = "ScoreBoard.PreparedTeam(pt1).Skater(sk9).Name"
+        self.crg.set_key(key, "Prepared Skater")
+        cap = self.new_capture()
+        cap.poll_once()
+        prepared = self.read_json("prepared_teams.json")
+        self.assertEqual(prepared["state"][key], "Prepared Skater")
+        # unchanged rosters are not rewritten, changed ones are
+        cap2_updates_before = cap.prepared_hash
+        cap.last_prepared_fetch = None  # force the next fetch window
+        cap.poll_once()
+        self.assertEqual(cap.prepared_hash, cap2_updates_before)
+
+
+class BuildBaseUrlTest(unittest.TestCase):
+    def test_plain_host_gets_port(self):
+        self.assertEqual(build_base_url("scoreboard.lan", 8000),
+                         "http://scoreboard.lan:8000")
+
+    def test_host_with_port_kept(self):
+        self.assertEqual(build_base_url("sb.lan:8100", 8000), "http://sb.lan:8100")
+
+    def test_ipv4(self):
+        self.assertEqual(build_base_url("10.0.0.5", 8000), "http://10.0.0.5:8000")
+
+    def test_ipv6_literal_bracketed(self):
+        self.assertEqual(build_base_url("fd00::5", 8000), "http://[fd00::5]:8000")
+
+    def test_ipv6_already_bracketed_with_port(self):
+        self.assertEqual(build_base_url("[fd00::5]:9000", 8000), "http://[fd00::5]:9000")
+
+    def test_ipv6_already_bracketed_without_port(self):
+        self.assertEqual(build_base_url("[fd00::5]", 8000), "http://[fd00::5]:8000")
 
 
 if __name__ == "__main__":
