@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>nws-jam-indexer</title>
+<style>
+  :root {
+    --bg: #1a1a2e;
+    --surface: #16213e;
+    --card: #0f3460;
+    --accent: #e94560;
+    --text: #eee;
+    --muted: #888;
+    --success: #4ecca3;
+    --warn: #f5a623;
+    --bar-bg: #2a2a4a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    padding: 2rem 1rem;
+  }
+  .container { width: 100%; max-width: 700px; }
+  h1 {
+    font-size: 1.5rem;
+    margin-bottom: 0.25rem;
+    color: var(--accent);
+  }
+  .subtitle { color: var(--muted); font-size: 0.85rem; margin-bottom: 1.5rem; }
+
+  .card {
+    background: var(--surface);
+    border-radius: 8px;
+    padding: 1.25rem;
+    margin-bottom: 1rem;
+  }
+  label {
+    display: block;
+    font-size: 0.8rem;
+    color: var(--muted);
+    margin-bottom: 0.25rem;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  input[type="text"], select {
+    width: 100%;
+    padding: 0.6rem 0.75rem;
+    border: 1px solid #333;
+    border-radius: 4px;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.95rem;
+    margin-bottom: 0.75rem;
+  }
+  input[type="text"]:focus, select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  .row { display: flex; gap: 0.75rem; }
+  .row > * { flex: 1; }
+  .row .narrow { flex: 0 0 auto; }
+
+  .checks {
+    display: flex;
+    gap: 1rem 1.5rem;
+    margin: 0.5rem 0;
+    flex-wrap: wrap;
+  }
+  .checks label {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    text-transform: none;
+    font-size: 0.9rem;
+    color: var(--text);
+    cursor: pointer;
+    margin-bottom: 0;
+  }
+  input[type="checkbox"] {
+    accent-color: var(--accent);
+    width: 16px;
+    height: 16px;
+  }
+
+  .btn {
+    display: inline-block;
+    padding: 0.7rem 2rem;
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 4px;
+    font-size: 1rem;
+    font-weight: 600;
+    cursor: pointer;
+    margin-top: 0.5rem;
+    transition: opacity 0.2s;
+  }
+  .btn:hover { opacity: 0.85; }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn.secondary {
+    background: var(--card);
+    border: 1px solid #555;
+    font-weight: 400;
+    font-size: 0.85rem;
+    padding: 0.6rem 1rem;
+    margin-top: 0;
+  }
+
+  /* Help tooltips */
+  .help-wrap {
+    position: relative;
+    display: inline-block;
+    vertical-align: middle;
+    margin-left: 2px;
+  }
+  .help-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 1px solid var(--muted);
+    color: var(--muted);
+    font-size: 0.65rem;
+    font-weight: 700;
+    cursor: help;
+  }
+  .help-wrap:hover .help-icon { border-color: var(--accent); color: var(--accent); }
+  .help-tip {
+    display: none;
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--card);
+    border: 1px solid #555;
+    border-radius: 6px;
+    padding: 0.6rem 0.75rem;
+    font-size: 0.78rem;
+    font-weight: 400;
+    color: var(--text);
+    width: 280px;
+    line-height: 1.45;
+    text-transform: none;
+    letter-spacing: 0;
+    z-index: 10;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+  }
+  .help-tip::after {
+    content: '';
+    position: absolute;
+    top: 100%;
+    left: 50%;
+    transform: translateX(-50%);
+    border: 6px solid transparent;
+    border-top-color: #555;
+  }
+  .help-wrap:hover .help-tip { display: block; }
+
+  .error-box {
+    display: none;
+    background: rgba(233, 69, 96, 0.12);
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    padding: 0.6rem 0.75rem;
+    font-size: 0.85rem;
+    margin-top: 0.75rem;
+  }
+  .error-box.active { display: block; }
+
+  /* Output */
+  #output-section { display: none; }
+  #output-section.active { display: block; }
+
+  .output-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin-bottom: 0.5rem;
+  }
+  .char-badge {
+    font-size: 0.75rem;
+    padding: 0.2rem 0.6rem;
+    border-radius: 10px;
+    background: var(--bar-bg);
+    color: var(--success);
+    font-weight: 600;
+  }
+  .char-badge.over { color: var(--accent); }
+  .warning-line {
+    color: var(--warn);
+    font-size: 0.78rem;
+    margin-bottom: 0.25rem;
+  }
+
+  .output-box {
+    background: var(--bg);
+    border: 1px solid #333;
+    border-radius: 4px;
+    padding: 0.75rem;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.8rem;
+    color: var(--text);
+    max-height: 400px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    line-height: 1.6;
+  }
+  .copy-btn {
+    float: right;
+    padding: 0.3rem 0.8rem;
+    background: var(--card);
+    color: var(--muted);
+    border: 1px solid #555;
+    border-radius: 3px;
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+  .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <h1>nws-jam-indexer</h1>
+  <p class="subtitle">Render YouTube chapters from captured scoreboard data</p>
+
+  <!-- Config -->
+  <div class="card">
+    <label for="data-dir">Captured data directory
+      <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">The scoreboard-data directory written by jam_capture.py during the bout (or a single game's folder inside it). Tip: drag the folder from Finder into this field.</span></span>
+    </label>
+    <div class="row">
+      <input type="text" id="data-dir" placeholder="Drag scoreboard-data folder here, or paste path"
+             onkeydown="if(event.key==='Enter')loadGames()">
+      <button class="btn secondary narrow" onclick="loadGames()">Load games</button>
+    </div>
+
+    <label for="game">Game</label>
+    <select id="game" disabled>
+      <option value="">— load a data directory first —</option>
+    </select>
+
+    <div class="row">
+      <div>
+        <label for="sync-mode">Video sync
+          <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">How to align scoreboard wall-clock times with the video. Easiest: scrub the video to the first jam's starting whistle and enter that video timestamp. Alternative: enter the wall-clock time (scoreboard laptop's clock) at which the video begins.</span></span>
+        </label>
+        <select id="sync-mode" onchange="syncModeChanged()">
+          <option value="anchor" selected>First jam starts at video time…</option>
+          <option value="wallclock">Video started at wall-clock…</option>
+        </select>
+      </div>
+      <div>
+        <label for="sync-value">&nbsp;</label>
+        <input type="text" id="sync-value" placeholder="e.g. 3:39 (MM:SS or HH:MM:SS)">
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <label for="team1">Team 1 label</label>
+        <input type="text" id="team1" placeholder="auto from scoreboard">
+      </div>
+      <div>
+        <label for="team2">Team 2 label</label>
+        <input type="text" id="team2" placeholder="auto from scoreboard">
+      </div>
+    </div>
+
+    <div class="checks">
+      <label><input type="checkbox" id="timeouts" checked> Include timeouts
+        <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">Add a chapter entry for every timeout and official review. Uncheck to shrink the description when you're near YouTube's 5000-character limit.</span></span>
+      </label>
+      <label><input type="checkbox" id="lineups" checked> Include lineups
+        <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">Add each team's fielded skaters below every jam entry, jammer first: * marks the jammer, ^ marks the pivot.</span></span>
+      </label>
+      <label><input type="checkbox" id="period-clock" checked> Include period clock
+        <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">Show the period clock in brackets after each entry, e.g. [14m06s].</span></span>
+      </label>
+      <label><input type="checkbox" id="numbers"> Player numbers instead of names
+        <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">Lineups show roster numbers (218* | 34^ | 55 …) instead of skater names. Much more compact.</span></span>
+      </label>
+      <label><input type="checkbox" id="penalties"> Penalty letters
+        <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">Append that jam's penalty codes to the skater who committed them, e.g. 218*XM = the jammer picked up X (cut) and M (multiplayer) during this jam.</span></span>
+      </label>
+      <label><input type="checkbox" id="intro" checked> 00:00 Intro line
+        <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">YouTube only activates chapters when the description's first timestamp is 00:00, so keep this on unless you add your own opening line.</span></span>
+      </label>
+      <label><input type="checkbox" id="legend" checked> Legend line
+        <span class="help-wrap"><span class="help-icon">?</span><span class="help-tip">One line explaining the markers to viewers: "Lineups: * jammer, ^ pivot, trailing letters = penalties that jam".</span></span>
+      </label>
+    </div>
+
+    <button class="btn" id="render-btn" onclick="render()">Render Chapters</button>
+    <div class="error-box" id="error-box"></div>
+  </div>
+
+  <!-- Output -->
+  <div class="card" id="output-section">
+    <button class="copy-btn" onclick="copyOutput()">Copy</button>
+    <div class="output-meta">
+      <label style="margin-bottom:0">Chapters output</label>
+      <span class="char-badge" id="char-badge"></span>
+    </div>
+    <div id="warnings"></div>
+    <div class="output-box" id="output-box"></div>
+  </div>
+
+</div>
+
+<script>
+function syncModeChanged() {
+  const mode = document.getElementById('sync-mode').value;
+  const input = document.getElementById('sync-value');
+  input.placeholder = mode === 'anchor'
+    ? 'e.g. 3:39 (MM:SS or HH:MM:SS)'
+    : 'e.g. 2026-08-08 19:00:03';
+}
+
+function showError(msg) {
+  const box = document.getElementById('error-box');
+  if (msg) {
+    box.textContent = msg;
+    box.classList.add('active');
+  } else {
+    box.classList.remove('active');
+  }
+}
+
+function loadGames() {
+  const dir = document.getElementById('data-dir').value.trim();
+  if (!dir) { showError('Enter the captured data directory first.'); return; }
+  showError('');
+  fetch('/api/games?dir=' + encodeURIComponent(dir))
+    .then(r => r.json())
+    .then(data => {
+      if (data.error) { showError(data.error); return; }
+      const sel = document.getElementById('game');
+      sel.innerHTML = '';
+      if (!data.games.length) {
+        sel.innerHTML = '<option value="">— no captured games found —</option>';
+        sel.disabled = true;
+        return;
+      }
+      data.games.forEach(g => {
+        const opt = document.createElement('option');
+        opt.value = g.game_id;
+        let label = g.name;
+        if (g.teams && g.teams.filter(Boolean).length === 2) {
+          label = g.teams.join(' vs ');
+          if (g.event_date) label = g.event_date + '  ' + label;
+        }
+        opt.textContent = label + '  (' + g.game_id.slice(0, 8) + ')';
+        sel.appendChild(opt);
+      });
+      sel.disabled = false;
+    })
+    .catch(err => showError('Cannot reach the renderer: ' + err));
+}
+
+function render() {
+  const btn = document.getElementById('render-btn');
+  showError('');
+  const params = {
+    data_dir: document.getElementById('data-dir').value.trim(),
+    game_id: document.getElementById('game').value,
+    sync_mode: document.getElementById('sync-mode').value,
+    sync_value: document.getElementById('sync-value').value,
+    include_timeouts: document.getElementById('timeouts').checked,
+    include_lineups: document.getElementById('lineups').checked,
+    include_period_clock: document.getElementById('period-clock').checked,
+    use_numbers: document.getElementById('numbers').checked,
+    penalty_letters: document.getElementById('penalties').checked,
+    include_intro: document.getElementById('intro').checked,
+    include_legend: document.getElementById('legend').checked,
+    team1: document.getElementById('team1').value,
+    team2: document.getElementById('team2').value,
+  };
+  if (!params.data_dir) { showError('Enter the captured data directory first.'); return; }
+
+  btn.disabled = true;
+  btn.textContent = 'Rendering…';
+  fetch('/api/render', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(params),
+  })
+  .then(r => r.json())
+  .then(data => {
+    btn.disabled = false;
+    btn.textContent = 'Render Chapters';
+    if (data.error) { showError(data.error); return; }
+
+    document.getElementById('output-section').classList.add('active');
+    document.getElementById('output-box').textContent = data.chapters;
+
+    const badge = document.getElementById('char-badge');
+    badge.textContent = data.chars + ' / 5000 chars';
+    badge.classList.toggle('over', data.chars > 5000);
+
+    const warnings = document.getElementById('warnings');
+    warnings.innerHTML = '';
+    (data.warnings || []).forEach(w => {
+      const div = document.createElement('div');
+      div.className = 'warning-line';
+      div.textContent = '⚠ ' + w;
+      warnings.appendChild(div);
+    });
+  })
+  .catch(err => {
+    btn.disabled = false;
+    btn.textContent = 'Render Chapters';
+    showError('Render failed: ' + err);
+  });
+}
+
+function copyOutput() {
+  const text = document.getElementById('output-box').textContent;
+  navigator.clipboard.writeText(text).then(() => {
+    const btn = document.querySelector('.copy-btn');
+    btn.textContent = 'Copied!';
+    setTimeout(() => btn.textContent = 'Copy', 1500);
+  });
+}
+</script>
+</body>
+</html>

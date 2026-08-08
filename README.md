@@ -59,9 +59,58 @@ scoreboard-data/
 - `...Jam(j).TeamJam(t).Fielding(pos).*` — lineups (jammer/pivot/blockers, star passes)
 - `...Team(t).Skater(id).*` — rosters and penalties
 
-## Chapter rendering
+## Chapter rendering (run this after the bout)
 
-Not built yet — the next phase adds a renderer (reusing the nws-bout-indexer web GUI) that takes a captured game directory plus the video's start wall-time and emits the YouTube chapters file per the [bout post-processing spec](https://github.com/autumnix/nws-bout-indexer/blob/main/Bout%20Post%20Processing%20Specs.txt).
+Turn a captured game into a YouTube chapters block. Web GUI:
+
+```bash
+python3 web.py          # then open http://localhost:9100
+```
+
+Point it at the `scoreboard-data` directory, pick the game, tell it where the
+first jam starts in your video, choose options, render, copy. The character
+counter tracks YouTube's 5000-character description limit.
+
+Or from the command line:
+
+```bash
+python3 chapter_renderer.py ./scoreboard-data --game <id> --p1j1-at 3:39 --numbers --penalties
+```
+
+Output follows the [bout post-processing spec](https://github.com/autumnix/nws-bout-indexer/blob/main/Bout%20Post%20Processing%20Specs.txt):
+
+```
+Period 1:
+00:03:39 P1J01 [29m57s]
+Texecutioners: 218*XM | 34^ | 55 | 89 | 12
+Hell Marys: 1837* | 21^ | 7 | 88 | 90
+
+00:14:42 Official Timeout [12m48s]
+00:15:48 P1J03 (Post Timeout) [12m08s]
+...
+```
+
+### Sync
+
+Scoreboard wall-clock times are mapped to video timestamps one of two ways:
+
+- **First jam anchor** (recommended): scrub the video to the first jam's
+  starting whistle and enter that video timestamp (`--p1j1-at 3:39`). Immune
+  to clock skew between the scoreboard laptop and the recording machine.
+- **Wall-clock start**: the scoreboard-clock time at video 00:00
+  (`--video-start "2026-08-08 19:00:03"`).
+
+### Rendering options
+
+| GUI checkbox | CLI flag | Effect |
+|--------------|----------|--------|
+| Include timeouts *(on)* | `--no-timeouts` | Timeout/review chapter entries; drop them to shrink the description ("(Post Timeout)" jam annotations are kept either way) |
+| Include lineups *(on)* | `--no-lineups` | Fielded skaters under each jam, jammer first — `*` marks the jammer, `^` the pivot |
+| Include period clock *(on)* | `--no-period-clock` | `[14m06s]` period clock after each entry |
+| Player numbers *(off)* | `--numbers` | `218* \| 34^ \| 55 …` instead of skater names — much more compact |
+| Penalty letters *(off)* | `--penalties` | Append that jam's penalty codes to the offender, e.g. `218*XM` |
+| 00:00 Intro line *(on)* | `--no-intro` | YouTube only activates chapters when the first timestamp is 00:00 |
+| Legend line *(on)* | `--no-legend` | One line explaining `*` / `^` / penalty letters to viewers |
 
 ## Development
 
