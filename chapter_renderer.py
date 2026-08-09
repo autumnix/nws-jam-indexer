@@ -69,6 +69,7 @@ class FieldedSkater:
         self.position = position
         self.number = number  # roster number as shown on the scoreboard
         self.uuid = uuid
+        self.not_fielded = False
 
 
 class Jam:
@@ -78,6 +79,7 @@ class Jam:
         self.walltime_start = 0
         self.walltime_end = 0
         self.period_clock_elapsed_start = 0
+        self.period_clock_elapsed_end: Optional[int] = None
         self.star_pass = False
         # team number (1/2) -> position -> FieldedSkater
         self.fieldings: Dict[int, Dict[str, FieldedSkater]] = {1: {}, 2: {}}
@@ -90,7 +92,9 @@ class Timeout:
         self.period = period
         self.id = tid
         self.walltime_start = 0
+        self.walltime_end = 0
         self.period_clock_elapsed_start = 0
+        self.period_clock_elapsed_end: Optional[int] = None
         self.owner = ""
         self.review = False
 
@@ -163,6 +167,20 @@ def list_games(data_dir: str) -> List[dict]:
     """Enumerate captured games in a jam_capture output directory."""
     data_dir = os.path.expanduser(data_dir)
     games = []
+    if os.path.isfile(os.path.join(data_dir, "game.json")):
+        # The directory IS a single game's folder.
+        info = {"game_id": "", "name": os.path.basename(data_dir.rstrip("/")),
+                "start": None}
+        try:
+            with open(os.path.join(data_dir, "meta.json"), encoding="utf-8") as f:
+                summary = json.load(f).get("summary", {})
+            info["name"] = summary.get("name") or info["name"]
+            info["teams"] = summary.get("teams")
+            info["state"] = summary.get("state")
+            info["event_date"] = summary.get("event_date")
+        except (OSError, ValueError):
+            pass
+        return [info]
     try:
         entries = sorted(os.listdir(data_dir))
     except OSError as e:
@@ -227,6 +245,10 @@ def load_game(game_json_path: str,
         m = PENALTY_RE.match(rest)
         if m:
             team, sid, pid = int(m.group(1)), m.group(2), m.group(3)
+            if pid == "0":
+                # Penalty(0) is CRG's reserved foul-out/expulsion marker
+                # (Skater.FO_EXP_ID), not a real penalty for letter output.
+                continue
             pen = penalties.setdefault((team, sid, pid), Penalty(team, sid, pid))
             field = rest[m.end():]
             if field == "Code":
@@ -265,8 +287,9 @@ def load_game(game_json_path: str,
             elif field == "Skater":
                 fielded.uuid = str(value)
             elif field == "NotFielded" and value:
-                fielded.number = ""
-                fielded.uuid = ""
+                # Flag, not a field clear: key order in the save is not
+                # guaranteed, so SkaterNumber may arrive after NotFielded.
+                fielded.not_fielded = True
             continue
 
         m = PERIOD_JAM_RE.search(rest)
@@ -282,6 +305,8 @@ def load_game(game_json_path: str,
                 jam.walltime_end = int(value or 0)
             elif field == "PeriodClockElapsedStart":
                 jam.period_clock_elapsed_start = int(value or 0)
+            elif field == "PeriodClockElapsedEnd":
+                jam.period_clock_elapsed_end = int(value or 0)
             elif field == "StarPass":
                 jam.star_pass = bool(value)
             continue
@@ -295,8 +320,12 @@ def load_game(game_json_path: str,
             field = rest[m.end():]
             if field == "WalltimeStart":
                 to.walltime_start = int(value or 0)
+            elif field == "WalltimeEnd":
+                to.walltime_end = int(value or 0)
             elif field == "PeriodClockElapsedStart":
                 to.period_clock_elapsed_start = int(value or 0)
+            elif field == "PeriodClockElapsedEnd":
+                to.period_clock_elapsed_end = int(value or 0)
             elif field == "Owner":
                 to.owner = str(value)
             elif field == "Review":
@@ -367,7 +396,7 @@ def fmt_video_ts(seconds: float) -> str:
 
 def fmt_period_clock(elapsed_ms: int, max_ms: int) -> str:
     remaining = max(0, max_ms - elapsed_ms) // 1000
-    return "%dm%02ds" % (remaining // 60, remaining % 60)
+    return "%02dm%02ds" % (remaining // 60, remaining % 60)
 
 
 def resolve_video_start(data: GameData, options: RenderOptions) -> int:
@@ -404,10 +433,13 @@ def _team_label(team: int, data: GameData, options: RenderOptions) -> str:
     return override or data.team_names[team]
 
 
-def _skater_label(fielded: FieldedSkater, data: GameData,
+def _skater_label(fielded: FieldedSkater, team: int, data: GameData,
                   options: RenderOptions) -> str:
     """Roster number or name for one fielded skater ('' if unknown)."""
-    number = fielded.number if fielded.number not in ("?",) else ""
+    if fielded.not_fielded:
+        return ""
+    # CRG emits '?' for an unidentified skater and 'n/a' for a not-fielded one.
+    number = fielded.number if fielded.number not in ("?", "n/a") else ""
     skater = data.skater_by_uuid(fielded.uuid) if fielded.uuid else None
     if skater:
         number = number or skater.number
@@ -416,11 +448,11 @@ def _skater_label(fielded: FieldedSkater, data: GameData,
     if skater and skater.name:
         return skater.name
     if number:
-        # No name known; fall back to the number rather than dropping the skater.
-        for team in (1, 2):
-            for sk in data.skaters[team].values():
-                if sk.number == number and sk.name:
-                    return sk.name
+        # No name known; look the number up on this team's roster only —
+        # opposing teams may both field the same number.
+        for sk in data.skaters[team].values():
+            if sk.number == number and sk.name:
+                return sk.name
         return number
     return ""
 
@@ -449,13 +481,13 @@ def _lineup_line(jam: Jam, team: int, data: GameData,
     for pos in positions:
         fielded = fieldings.get(pos)
         mark = POSITION_MARKS.get(pos, "")
-        label = _skater_label(fielded, data, options) if fielded else ""
+        label = _skater_label(fielded, team, data, options) if fielded else ""
         if not label:
             # Old-spec behavior: an unknown jammer still shows its star so the
             # reader can see a star pass/unidentified jammer; other empty
             # positions are omitted entirely.
             if pos == "Jammer" and any(
-                    _skater_label(f, data, options)
+                    _skater_label(f, team, data, options)
                     for f in fieldings.values() if f):
                 entries.append("*")
             continue
@@ -473,16 +505,28 @@ def render_chapters(data: GameData, options: RenderOptions):
     warnings = []
     video_start = resolve_video_start(data, options)
 
-    # Post-timeout annotations come from the complete event sequence, so they
-    # survive even when timeout entries themselves are excluded from output.
+    # Chapter placement per the bout post-processing spec: a jam's chapter
+    # starts when its lineup phase appears on the scoreboard — the previous
+    # jam's end, or for post-timeout jams the timeout's end — not at the jam
+    # whistle. The first jam of a period keeps its whistle time (there is no
+    # earlier datum in CRG saves). The period clock shown is the reading at
+    # that moment. Derived from the COMPLETE event sequence so annotations and
+    # placement survive when timeout entries are excluded from output.
     all_events = sorted(list(data.jams) + list(data.timeouts),
                         key=lambda e: e.walltime_start)
-    post_timeout_jams = set()
+    placement = {}  # id(event) -> (chapter_ms, clock_elapsed_ms, post_timeout)
     prev = None
     for event in all_events:
-        if event.kind == "jam" and prev is not None \
-                and prev.kind == "timeout" and prev.period == event.period:
-            post_timeout_jams.add((event.period, event.number))
+        chapter_ms = event.walltime_start
+        clock_elapsed = event.period_clock_elapsed_start
+        post = False
+        if event.kind == "jam" and prev is not None and prev.period == event.period:
+            post = prev.kind == "timeout"
+            if prev.walltime_end and prev.walltime_end <= event.walltime_start:
+                chapter_ms = prev.walltime_end
+                if prev.period_clock_elapsed_end is not None:
+                    clock_elapsed = prev.period_clock_elapsed_end
+        placement[id(event)] = (chapter_ms, clock_elapsed, post)
         prev = event
 
     events = all_events if options.include_timeouts else list(data.jams)
@@ -500,9 +544,11 @@ def render_chapters(data: GameData, options: RenderOptions):
 
     current_period = None
     skipped_before_start = 0
+    emitted_timestamps = [0.0] if options.include_intro else []
 
     for event in events:
-        seconds = (event.walltime_start - video_start) / 1000.0
+        chapter_ms, clock_elapsed, post_timeout = placement[id(event)]
+        seconds = (chapter_ms - video_start) / 1000.0
         if seconds < 0:
             skipped_before_start += 1
             continue
@@ -515,13 +561,11 @@ def render_chapters(data: GameData, options: RenderOptions):
 
         clock = ""
         if options.include_period_clock:
-            clock = " [%s]" % fmt_period_clock(
-                event.period_clock_elapsed_start, data.period_max_ms)
+            clock = " [%s]" % fmt_period_clock(clock_elapsed, data.period_max_ms)
 
+        emitted_timestamps.append(seconds)
         if event.kind == "jam":
-            post = ""
-            if (event.period, event.number) in post_timeout_jams:
-                post = " (Post Timeout)"
+            post = " (Post Timeout)" if post_timeout else ""
             lines.append("%s P%dJ%02d%s%s" % (
                 fmt_video_ts(seconds), event.period, event.number, post, clock))
             if options.include_lineups:
@@ -535,6 +579,13 @@ def render_chapters(data: GameData, options: RenderOptions):
                 fmt_video_ts(seconds), timeout_title(event, data, options), clock))
             lines.append("")
 
+    if emitted_timestamps and int(emitted_timestamps[0]) > 0:
+        warnings.append("first timestamp is not 00:00 — YouTube only activates "
+                        "chapters when the list starts at 00:00; re-enable the "
+                        "00:00 Intro line or add your own 00:00 entry")
+    if len(emitted_timestamps) < 3:
+        warnings.append("only %d timestamp(s) — YouTube needs at least 3 to "
+                        "show chapters" % len(emitted_timestamps))
     if skipped_before_start:
         warnings.append("%d event(s) happened before the video start and were "
                         "omitted" % skipped_before_start)

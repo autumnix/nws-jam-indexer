@@ -317,6 +317,15 @@
 </div>
 
 <script>
+let loadedDir = null;
+
+function resetGameList() {
+  const sel = document.getElementById('game');
+  sel.innerHTML = '<option value="">— load a data directory first —</option>';
+  sel.disabled = true;
+  loadedDir = null;
+}
+
 function syncModeChanged() {
   const mode = document.getElementById('sync-mode').value;
   const input = document.getElementById('sync-value');
@@ -350,6 +359,7 @@ function loadGames() {
         sel.disabled = true;
         return;
       }
+      loadedDir = dir;
       data.games.forEach(g => {
         const opt = document.createElement('option');
         opt.value = g.game_id;
@@ -358,7 +368,8 @@ function loadGames() {
           label = g.teams.join(' vs ');
           if (g.event_date) label = g.event_date + '  ' + label;
         }
-        opt.textContent = label + '  (' + g.game_id.slice(0, 8) + ')';
+        if (g.game_id) label += '  (' + g.game_id.slice(0, 8) + ')';
+        opt.textContent = label;
         sel.appendChild(opt);
       });
       sel.disabled = false;
@@ -397,7 +408,12 @@ function render() {
   .then(data => {
     btn.disabled = false;
     btn.textContent = 'Render Chapters';
-    if (data.error) { showError(data.error); return; }
+    if (data.error) {
+      // Don't leave a previous render on screen under the new error.
+      document.getElementById('output-section').classList.remove('active');
+      showError(data.error);
+      return;
+    }
 
     document.getElementById('output-section').classList.add('active');
     document.getElementById('output-box').textContent = data.chapters;
@@ -418,18 +434,54 @@ function render() {
   .catch(err => {
     btn.disabled = false;
     btn.textContent = 'Render Chapters';
+    document.getElementById('output-section').classList.remove('active');
     showError('Render failed: ' + err);
   });
 }
 
-function copyOutput() {
-  const text = document.getElementById('output-box').textContent;
-  navigator.clipboard.writeText(text).then(() => {
-    const btn = document.querySelector('.copy-btn');
-    btn.textContent = 'Copied!';
-    setTimeout(() => btn.textContent = 'Copy', 1500);
-  });
+function copyFeedback(ok) {
+  const btn = document.querySelector('.copy-btn');
+  btn.textContent = ok ? 'Copied!' : 'Copy failed — select manually';
+  setTimeout(() => btn.textContent = 'Copy', ok ? 1500 : 3000);
 }
+
+function copyOutput() {
+  const box = document.getElementById('output-box');
+  const text = box.textContent;
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text)
+      .then(() => copyFeedback(true))
+      .catch(() => copyFeedback(copyFallback(box)));
+    return;
+  }
+  copyFeedback(copyFallback(box));
+}
+
+function copyFallback(box) {
+  // Non-secure contexts (e.g. served over LAN with --host) have no
+  // navigator.clipboard; select the text and try the legacy command.
+  const range = document.createRange();
+  range.selectNodeContents(box);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  try {
+    return document.execCommand('copy');
+  } catch (e) {
+    return false;
+  }
+}
+
+// Wire up initial state: placeholder must match a form-restored sync mode
+// (bfcache/F5 restores control values without firing change events), and an
+// edited data dir invalidates the previously loaded game list.
+syncModeChanged();
+window.addEventListener('pageshow', syncModeChanged);
+document.getElementById('data-dir').addEventListener('input', () => {
+  if (document.getElementById('data-dir').value.trim() !== loadedDir) {
+    resetGameList();
+  }
+});
 </script>
 </body>
 </html>

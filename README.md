@@ -100,6 +100,10 @@ Scoreboard wall-clock times are mapped to video timestamps one of two ways:
 - **Wall-clock start**: the scoreboard-clock time at video 00:00
   (`--video-start "2026-08-08 19:00:03"`).
 
+Per the spec, chapters land where each jam's lineup phase begins (the previous
+jam's end, or the timeout's end for post-timeout jams) so viewers see the
+lineups form; only the first jam of each period uses the whistle itself.
+
 ### Rendering options
 
 | GUI checkbox | CLI flag | Effect |

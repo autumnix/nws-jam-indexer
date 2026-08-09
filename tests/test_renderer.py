@@ -52,8 +52,9 @@ def fixture_state():
         j = G + ".Period(%d).Jam(%d)" % (period, number)
         s[j + ".Number"] = number
         s[j + ".WalltimeStart"] = wall_start
-        s[j + ".WalltimeEnd"] = wall_start + 90_000
+        s[j + ".WalltimeEnd"] = wall_start + 60_000
         s[j + ".PeriodClockElapsedStart"] = elapsed_start
+        s[j + ".PeriodClockElapsedEnd"] = elapsed_start + 60_000
         s[j + ".StarPass"] = False
         if not lineups:
             return
@@ -67,12 +68,15 @@ def fixture_state():
                 s[fp + ".Skater"] = sid
                 s[fp + ".NotFielded"] = False
 
-    # Period 1: J1 at +3:39, J2 at +5:03; official TO at +14:42; J3 post-TO.
+    # Period 1: J1 whistle at +3:39 (ends +4:39, where J2's chapter goes);
+    # J2 whistle at +5:03; official TO at +14:42 ending +15:42; J3 post-TO.
     jam(1, 1, T0 + 219_000, 3_000)          # period clock 29m57s remaining
-    jam(1, 2, T0 + 303_000, 87_000)         # 28m33s remaining
+    jam(1, 2, T0 + 303_000, 87_000)
     to1 = G + ".Period(1).Timeout(to-official)"
     s[to1 + ".WalltimeStart"] = T0 + 882_000
+    s[to1 + ".WalltimeEnd"] = T0 + 942_000
     s[to1 + ".PeriodClockElapsedStart"] = 17 * MIN + 12_000   # 12m48s remaining
+    s[to1 + ".PeriodClockElapsedEnd"] = 17 * MIN + 12_000     # clock stopped
     s[to1 + ".Owner"] = "O"
     s[to1 + ".Review"] = False
     jam(1, 3, T0 + 948_000, 17 * MIN + 52_000)
@@ -81,24 +85,31 @@ def fixture_state():
     s[G + ".Period(1).Jam(4).WalltimeStart"] = 0
     s[G + ".Period(1).Timeout(noTimeout).WalltimeStart"] = 0
 
-    # Period 2: team timeout for team 2, official review for team 1.
+    # Period 2: team timeout for team 2, official review for team 1
+    # (ends +1:04:20, where the post-timeout J2 chapter goes).
     jam(2, 1, T0 + 3_600_000, 0)
     to2 = G + ".Period(2).Timeout(to-team2)"
     s[to2 + ".WalltimeStart"] = T0 + 3_700_000
+    s[to2 + ".WalltimeEnd"] = T0 + 3_760_000
     s[to2 + ".PeriodClockElapsedStart"] = 2 * MIN
+    s[to2 + ".PeriodClockElapsedEnd"] = 2 * MIN
     s[to2 + ".Owner"] = "%s_2" % GID
     s[to2 + ".Review"] = False
     to3 = G + ".Period(2).Timeout(to-review1)"
     s[to3 + ".WalltimeStart"] = T0 + 3_800_000
+    s[to3 + ".WalltimeEnd"] = T0 + 3_860_000
     s[to3 + ".PeriodClockElapsedStart"] = 3 * MIN
+    s[to3 + ".PeriodClockElapsedEnd"] = 3 * MIN
     s[to3 + ".Owner"] = "%s_1" % GID
     s[to3 + ".Review"] = True
     jam(2, 2, T0 + 3_900_000, 4 * MIN, lineups=False)
 
     # Penalties: 218 picks up X and M in P1J1; 7 picks up B in P1J2.
+    # Penalty(0) is CRG's foul-out marker and must never render as letters.
     for pid, sid, team, code, period, jam_no, n in [
             ("1", "t1a", 1, "X", 1, 1, 1),
             ("2", "t1a", 1, "M", 1, 1, 2),
+            ("0", "t1a", 1, "FO", 1, 1, 0),
             ("1", "t2c", 2, "B", 1, 2, 1)]:
         p = G + ".Team(%d).Skater(%s).Penalty(%s)" % (team, sid, pid)
         s[p + ".Code"] = code
@@ -134,10 +145,9 @@ class RendererTest(unittest.TestCase):
         text, warnings = self.render()
         self.assertIn("00:00 Intro", text)
         self.assertIn("Period 1:", text)
+        # First jam of a period: chapter at the whistle.
         self.assertIn("00:03:39 P1J01 [29m57s]", text)
-        self.assertIn("00:05:03 P1J02 [28m33s]", text)
         self.assertIn("00:14:42 Official Timeout [12m48s]", text)
-        self.assertIn("00:15:48 P1J03 (Post Timeout) [12m08s]", text)
         self.assertIn("Period 2:", text)
         self.assertIn("01:00:00 P2J01 [30m00s]", text)
         self.assertIn("Hell Marys Timeout", text)
@@ -146,6 +156,15 @@ class RendererTest(unittest.TestCase):
         # never-started jam and pregame placeholder are absent
         self.assertNotIn("P1J04", text)
         self.assertNotIn("P0J", text)
+
+    def test_spec_chapter_placement(self):
+        text, _ = self.render()
+        # Jam N>1: chapter at the previous jam's end (lineup start), with the
+        # period clock reading from that moment.
+        self.assertIn("00:04:39 P1J02 [28m57s]", text)
+        # Post-timeout jams: chapter at the timeout's end.
+        self.assertIn("00:15:42 P1J03 (Post Timeout) [12m48s]", text)
+        self.assertIn("01:04:20 P2J02 (Post Timeout) [27m00s]", text)
 
     def test_names_lineups_with_markers(self):
         text, _ = self.render()
@@ -165,6 +184,7 @@ class RendererTest(unittest.TestCase):
         # 218 got X then M in P1J1; 7 got B in P1J2 — and only in those jams.
         self.assertIn("218*XM | 34^ | 55 | 89 | 12", text)
         self.assertIn("7B | 88 | 90", text)
+        self.assertNotIn("FO", text)  # foul-out marker never leaks as letters
         p1j1 = text.split("P1J01")[1].split("P1J02")[0]
         p1j2 = text.split("P1J02")[1].split("Official Timeout")[0]
         p1j3 = text.split("P1J03")[1].split("Period 2:")[0]
@@ -239,6 +259,67 @@ class RendererTest(unittest.TestCase):
         text, _ = render_chapters(data, RenderOptions(video_start_ms=T0,
                                                       use_numbers=True))
         self.assertIn("Texecutioners: * | 34^ | 55 | 89 | 12", text)
+
+    def test_period_clock_zero_padded_below_ten_minutes(self):
+        from chapter_renderer import fmt_period_clock
+        self.assertEqual(fmt_period_clock((30 * 60 - (8 * 60 + 32)) * 1000,
+                                          30 * 60 * 1000), "08m32s")
+
+    def test_duplicate_number_resolves_within_own_team(self):
+        data = load_game(os.path.join(self.game_dir, "game.json"))
+        # Both teams roster a #23; team 2's jam fields #23 by number only.
+        data.skaters[1]["dup1"] = type(data.skaters[1]["t1a"])("dup1", "23", "Wrong Team")
+        data.skaters[2]["dup2"] = type(data.skaters[1]["t1a"])("dup2", "23", "Right Team")
+        jam = [j for j in data.jams if (j.period, j.number) == (1, 1)][0]
+        jam.fieldings[2]["Jammer"].number = "23"
+        jam.fieldings[2]["Jammer"].uuid = ""
+        text, _ = render_chapters(data, RenderOptions(video_start_ms=T0))
+        self.assertIn("Hell Marys: Right Team*", text)
+        self.assertNotIn("Wrong Team", text)
+
+    def test_not_fielded_position_omitted(self):
+        data = load_game(os.path.join(self.game_dir, "game.json"))
+        jam = [j for j in data.jams if (j.period, j.number) == (1, 1)][0]
+        blocker = jam.fieldings[1]["Blocker3"]
+        blocker.not_fielded = True
+        blocker.number = "n/a"  # what CRG reports for a NotFielded position
+        blocker.uuid = ""
+        text, _ = render_chapters(data, RenderOptions(video_start_ms=T0,
+                                                      use_numbers=True))
+        self.assertIn("Texecutioners: 218* | 34^ | 55 | 89\n", text)
+        self.assertNotIn("n/a", text)
+
+    def test_na_sentinel_filtered_even_without_flag(self):
+        data = load_game(os.path.join(self.game_dir, "game.json"))
+        jam = [j for j in data.jams if (j.period, j.number) == (1, 1)][0]
+        jam.fieldings[1]["Blocker3"].number = "n/a"
+        jam.fieldings[1]["Blocker3"].uuid = ""
+        text, _ = render_chapters(data, RenderOptions(video_start_ms=T0,
+                                                      use_numbers=True))
+        self.assertNotIn("n/a", text)
+
+    def test_no_intro_warns_about_youtube_activation(self):
+        text, warnings = self.render(include_intro=False)
+        self.assertNotIn("00:00 Intro", text)
+        self.assertTrue(any("first timestamp is not 00:00" in w
+                            for w in warnings))
+        # with the intro on there is no such warning
+        _, warnings_on = self.render()
+        self.assertFalse(any("00:00" in w for w in warnings_on))
+
+    def test_too_few_chapters_warns(self):
+        data = load_game(os.path.join(self.game_dir, "game.json"))
+        data.jams = data.jams[:1]
+        data.timeouts = []
+        _, warnings = render_chapters(
+            data, RenderOptions(video_start_ms=T0, include_intro=False))
+        self.assertTrue(any("at least 3" in w for w in warnings))
+
+    def test_list_games_single_game_folder(self):
+        games = list_games(self.game_dir)
+        self.assertEqual(len(games), 1)
+        self.assertEqual(games[0]["game_id"], "")
+        self.assertEqual(games[0]["name"], "Texies vs Marys")
 
     def test_resolve_and_list(self):
         games = list_games(self.dir)

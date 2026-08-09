@@ -8,7 +8,9 @@ Open: http://localhost:9100
 import argparse
 import json
 import os
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+import sys
+import traceback
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from chapter_renderer import (RenderError, RenderOptions, list_games,
@@ -18,8 +20,13 @@ from chapter_renderer import (RenderError, RenderOptions, list_games,
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-class Handler(SimpleHTTPRequestHandler):
-    """Handle API routes and serve the single-page UI."""
+class Handler(BaseHTTPRequestHandler):
+    """Handle API routes and serve the single-page UI.
+
+    Deliberately not a SimpleHTTPRequestHandler subclass: nothing outside the
+    explicit routes below (including HEAD requests) should touch the
+    filesystem.
+    """
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -101,11 +108,15 @@ class Handler(SimpleHTTPRequestHandler):
                 team2_label=str(params.get("team2", "")).strip(),
             )
             text, warnings = render_chapters(data, options)
-        except RenderError as e:
+        except (RenderError, argparse.ArgumentTypeError) as e:
+            # ArgumentTypeError comes from the parse_video_ts/parse_wallclock
+            # input validators; both are user errors, not bugs.
             self._json_response(400, {"error": str(e)})
             return
-        except Exception as e:  # argparse type helpers raise ArgumentTypeError
-            self._json_response(400, {"error": str(e)})
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            self._json_response(500, {"error": "internal renderer error — "
+                                               "see the web.py terminal"})
             return
         self._json_response(200, {
             "chapters": text,
@@ -129,8 +140,11 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description="nws-jam-indexer web UI")
     ap.add_argument("--port", type=int, default=9100)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address; the API browses local paths, so only "
+                         "expose beyond loopback deliberately (default: %(default)s)")
     args = ap.parse_args()
-    server = HTTPServer(("0.0.0.0", args.port), Handler)
+    server = HTTPServer((args.host, args.port), Handler)
     print("nws-jam-indexer web UI")
     print("  http://localhost:%d" % args.port)
     print("  Press Ctrl+C to stop")
